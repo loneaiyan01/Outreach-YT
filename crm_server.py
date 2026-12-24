@@ -10,7 +10,9 @@ from __future__ import annotations
 import base64
 import datetime
 import errno
+import hashlib
 import hmac
+import http.cookies
 import json
 import mimetypes
 import os
@@ -21,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from http import HTTPStatus
@@ -41,6 +44,92 @@ VENDOR_DIR = BASE_DIR / "vendor"
 CLOUD_MODE = bool(os.environ.get("PORT")) or os.environ.get("CRM_CLOUD_MODE", "").strip().lower() in ("1", "true", "yes")
 AUTH_USERNAME = os.environ.get("CRM_USERNAME", "admin")
 AUTH_PASSWORD = os.environ.get("CRM_PASSWORD", "")
+SESSION_COOKIE_NAME = "crm_session"
+SESSION_TTL_SEC = 30 * 24 * 60 * 60  # 30 days
+SESSION_SECRET = os.environ.get("CRM_SESSION_SECRET") or hashlib.sha256(
+    f"outreach-crm:{AUTH_USERNAME}:{AUTH_PASSWORD}".encode("utf-8")
+).digest()
+
+LOGIN_PAGE_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Outreach CRM — Sign In</title>
+  <style>
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 20px;
+    }
+    .card {
+      width: 100%;
+      max-width: 380px;
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 14px;
+      padding: 28px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+    }
+    h1 { margin: 0 0 6px; font-size: 22px; font-weight: 650; }
+    p { margin: 0 0 22px; font-size: 14px; color: #94a3b8; }
+    label { display: block; font-size: 13px; color: #cbd5e1; margin: 14px 0 6px; }
+    input {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid #475569;
+      background: #0f172a;
+      color: #f8fafc;
+      font-size: 15px;
+      outline: none;
+    }
+    input:focus { border-color: #3b82f6; box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25); }
+    button {
+      width: 100%;
+      margin-top: 20px;
+      padding: 11px 14px;
+      border: 0;
+      border-radius: 8px;
+      background: #2563eb;
+      color: #fff;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: #1d4ed8; }
+    .err {
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.4);
+      color: #fca5a5;
+      border-radius: 8px;
+      padding: 9px 12px;
+      font-size: 13px;
+      margin-bottom: 10px;
+    }
+  </style>
+</head>
+<body>
+  <form class="card" method="POST" action="/login">
+    <h1>Outreach CRM</h1>
+    <p>Sign in to access your lead tracker.</p>
+    __ERROR__
+    <label for="username">Username</label>
+    <input id="username" name="username" type="text" autocomplete="username" required autofocus />
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required />
+    <button type="submit">Sign In</button>
+  </form>
+</body>
+</html>
+"""
 
 PREFERRED_PORTS = list(range(8765, 8776))
 MAX_DAILY_BACKUPS = 30
@@ -346,8 +435,38 @@ class CRMRequestHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
 
+    def _make_session_token(self) -> str:
+        exp = str(int(time.time()) + SESSION_TTL_SEC)
+        payload = f"{AUTH_USERNAME}:{exp}"
+        sig = hmac.new(SESSION_SECRET, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"{exp}.{sig}"
+
+    def _verify_session_cookie(self) -> bool:
+        raw_cookie = self.headers.get("Cookie", "")
+        if not raw_cookie:
+            return False
+        jar = http.cookies.SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+        except Exception:
+            return False
+        morsel = jar.get(SESSION_COOKIE_NAME)
+        if not morsel or not morsel.value or "." not in morsel.value:
+            return False
+        exp_str, _, sig = morsel.value.partition(".")
+        try:
+            if int(exp_str) < int(time.time()):
+                return False
+        except ValueError:
+            return False
+        payload = f"{AUTH_USERNAME}:{exp_str}"
+        expected = hmac.new(SESSION_SECRET, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, expected)
+
     def _is_authorized(self) -> bool:
         if not AUTH_PASSWORD:
+            return True
+        if self._verify_session_cookie():
             return True
         auth_header = self.headers.get("Authorization", "")
         if not auth_header.startswith("Basic "):
@@ -359,17 +478,38 @@ class CRMRequestHandler(BaseHTTPRequestHandler):
             return False
         return hmac.compare_digest(username, AUTH_USERNAME) and hmac.compare_digest(password, AUTH_PASSWORD)
 
-    def _require_auth(self) -> bool:
+    def _send_login_page(self, status: int = HTTPStatus.OK, error: str = "") -> None:
+        err_html = f'<div class="err">{error}</div>' if error else ""
+        body = LOGIN_PAGE_HTML.replace("__ERROR__", err_html).encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def _send_redirect(self, location: str, set_cookie: Optional[str] = None) -> None:
+        try:
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Location", location)
+            if set_cookie:
+                self.send_header("Set-Cookie", set_cookie)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def _require_auth(self, redirect_to_login: bool = False) -> bool:
         if self._is_authorized():
             return True
-        body = b"Authentication required"
-        self.send_response(HTTPStatus.UNAUTHORIZED)
-        self.send_header("WWW-Authenticate", 'Basic realm="Outreach CRM"')
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        if redirect_to_login:
+            self._send_redirect("/login")
+            return False
+        self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Authentication required"})
         return False
 
     def do_GET(self) -> None:
@@ -389,7 +529,22 @@ class CRMRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if not self._require_auth():
+        if path == "/login":
+            if self._is_authorized():
+                self._send_redirect("/")
+            else:
+                self._send_login_page()
+            return
+
+        if path == "/logout":
+            self._send_redirect(
+                "/login",
+                set_cookie=f"{SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
+            )
+            return
+
+        is_page = path in ("/", "/index.html", "/outreach_lead_tracker.html")
+        if not self._require_auth(redirect_to_login=is_page):
             return
 
         if path in ("/", "/index.html", "/outreach_lead_tracker.html"):
@@ -432,6 +587,28 @@ class CRMRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = self.path.split("?", 1)[0]
+
+        if path == "/login":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(min(length, 16384)).decode("utf-8") if length > 0 else ""
+                form = urllib.parse.parse_qs(raw)
+                username = (form.get("username") or [""])[0]
+                password = (form.get("password") or [""])[0]
+            except Exception:
+                self._send_login_page(HTTPStatus.BAD_REQUEST, "Invalid sign-in request.")
+                return
+            if not AUTH_PASSWORD or (
+                hmac.compare_digest(username, AUTH_USERNAME) and hmac.compare_digest(password, AUTH_PASSWORD)
+            ):
+                token = self._make_session_token()
+                proto = self.headers.get("X-Forwarded-Proto", "").lower()
+                secure = "; Secure" if proto == "https" else ""
+                cookie = f"{SESSION_COOKIE_NAME}={token}; Path=/; Max-Age={SESSION_TTL_SEC}; HttpOnly; SameSite=Lax{secure}"
+                self._send_redirect("/", set_cookie=cookie)
+                return
+            self._send_login_page(HTTPStatus.UNAUTHORIZED, "Invalid username or password.")
+            return
 
         if not self._require_auth():
             return
