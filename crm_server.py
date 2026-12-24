@@ -162,6 +162,95 @@ def ensure_directories() -> None:
                 shutil.copy2(SEED_DATA_FILE, DATA_FILE)
 
 
+REPAIR_MAP_FILE = DEFAULT_DATA_DIR / "note_repair_20261225.json"
+NOTE_REPAIR_MARKER = "2026-12-25_v1"
+
+
+def apply_one_time_note_repair() -> None:
+    """Idempotent one-time startup migration that repairs shifted lead notes in DATA_FILE."""
+    if not DATA_FILE.exists() or not REPAIR_MAP_FILE.is_file():
+        return
+    with DATA_LOCK:
+        try:
+            data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"[note-repair] skipped (could not read DATA_FILE): {exc}", flush=True)
+            return
+        if not isinstance(data, dict) or not isinstance(data.get("leads"), list):
+            return
+        meta = data.get("meta")
+        if not isinstance(meta, dict):
+            meta = {}
+            data["meta"] = meta
+        if meta.get("noteRepairApplied") == NOTE_REPAIR_MARKER:
+            return
+
+        try:
+            repair_map = json.loads(REPAIR_MAP_FILE.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"[note-repair] skipped (could not read repair map): {exc}", flush=True)
+            return
+
+        clean_by_id: dict[str, list[str]] = repair_map.get("cleanById") or {}
+        clear_ids: set[str] = set(repair_map.get("clearIds") or [])
+        shifted_vals: set[str] = set(repair_map.get("shiftedValues") or [])
+
+        backup_path = BACKUP_DIR / "crm_data_pre_note_repair_20261225.json"
+        if not backup_path.exists():
+            try:
+                atomic_write_json(backup_path, data)
+            except Exception as exc:
+                print(f"[note-repair] aborted (backup failed): {exc}", flush=True)
+                return
+
+        restored_leads = 0
+        cleared_leads = 0
+        preserved_new_notes = 0
+
+        for lead in data["leads"]:
+            if not isinstance(lead, dict):
+                continue
+            lid = lead.get("id")
+            if lid in clean_by_id:
+                clean_notes = clean_by_id[lid]
+                changed = False
+                for idx, field in enumerate(("note1", "note2", "note3")):
+                    cur_val = lead.get(field) or ""
+                    target_val = clean_notes[idx] if idx < len(clean_notes) else ""
+                    if cur_val == target_val:
+                        continue
+                    if cur_val == "" or cur_val in shifted_vals:
+                        lead[field] = target_val
+                        changed = True
+                    else:
+                        preserved_new_notes += 1
+                if changed:
+                    restored_leads += 1
+            elif lid in clear_ids:
+                changed = False
+                for field in ("note1", "note2", "note3"):
+                    cur_val = lead.get(field) or ""
+                    if cur_val in shifted_vals:
+                        lead[field] = ""
+                        changed = True
+                    elif cur_val:
+                        preserved_new_notes += 1
+                if changed:
+                    cleared_leads += 1
+
+        now_iso = utc_now_iso()
+        meta["noteRepairApplied"] = NOTE_REPAIR_MARKER
+        meta["revision"] = int(meta.get("revision") or 0) + 1
+        meta["updatedAt"] = now_iso
+        data["savedAt"] = now_iso
+        atomic_write_json(DATA_FILE, data)
+        print(
+            f"[note-repair] applied {NOTE_REPAIR_MARKER}: "
+            f"restored={restored_leads}, cleared={cleared_leads}, preserved_custom={preserved_new_notes}",
+            flush=True,
+        )
+
+
 def utc_now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -755,6 +844,12 @@ def main() -> int:
                 print(f"Outreach CRM is already running at: {existing_url}")
                 print("Open that URL in any browser.")
             return 2 if not launch_browser else 0
+
+    # One-time idempotent repair for shifted lead notes on existing volumes
+    try:
+        apply_one_time_note_repair()
+    except Exception as exc:
+        print(f"[note-repair] error: {exc}", flush=True)
 
     # Ensure today's daily backup exists on first launch if data already exists
     try:
