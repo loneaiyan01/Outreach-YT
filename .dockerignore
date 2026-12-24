@@ -1,0 +1,10 @@
+.git
+.gitignore
+data/backups
+data/.crm_server.lock
+__pycache__
+*.pyc
+tests
+docs
+Launch CRM.bat
+README.md
