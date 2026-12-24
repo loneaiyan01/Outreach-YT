@@ -5979,13 +5979,13 @@
                 <td>${renderLinkCell(lead.id, "youtubeLink", lead.youtubeLink, "youtube.com/...", ytDup)}</td>
                 <td>${renderLinkCell(lead.id, "website", lead.website, "https://...", false)}</td>
                 <td>
-                  <textarea rows="1" class="cell-input cell-note" data-id="${escapeHtml(lead.id)}" data-field="note1" placeholder="Add note..." aria-label="Notes 1" ${roAttr}>${escapeHtml(lead.note1)}</textarea>
+                  <textarea rows="1" class="cell-input cell-note" data-id="${escapeHtml(lead.id)}" data-field="note1" placeholder="Add note..." aria-label="Notes 1" autocomplete="off" ${roAttr}>${escapeHtml(lead.note1)}</textarea>
                 </td>
                 <td>
-                  <textarea rows="1" class="cell-input cell-note" data-id="${escapeHtml(lead.id)}" data-field="note2" placeholder="Add note..." aria-label="Notes 2" ${roAttr}>${escapeHtml(lead.note2)}</textarea>
+                  <textarea rows="1" class="cell-input cell-note" data-id="${escapeHtml(lead.id)}" data-field="note2" placeholder="Add note..." aria-label="Notes 2" autocomplete="off" ${roAttr}>${escapeHtml(lead.note2)}</textarea>
                 </td>
                 <td>
-                  <textarea rows="1" class="cell-input cell-note" data-id="${escapeHtml(lead.id)}" data-field="note3" placeholder="Add note..." aria-label="Notes 3" ${roAttr}>${escapeHtml(lead.note3)}</textarea>
+                  <textarea rows="1" class="cell-input cell-note" data-id="${escapeHtml(lead.id)}" data-field="note3" placeholder="Add note..." aria-label="Notes 3" autocomplete="off" ${roAttr}>${escapeHtml(lead.note3)}</textarea>
                 </td>
                 <td style="text-align:center;">
                   <button type="button" class="row-delete-btn" data-delete-id="${escapeHtml(lead.id)}" title="Move to Trash" aria-label="Move to Trash">
@@ -6052,15 +6052,15 @@
                 <div class="mobile-card-notes">
                   <div class="mobile-field">
                     <span class="mobile-field-label">Notes 1</span>
-                    <textarea rows="1" class="cell-input cell-note" data-id="${escapeHtml(lead.id)}" data-field="note1" placeholder="Notes 1..." ${roAttr}>${escapeHtml(lead.note1)}</textarea>
+                    <textarea rows="1" class="cell-input cell-note" data-id="${escapeHtml(lead.id)}" data-field="note1" placeholder="Notes 1..." autocomplete="off" ${roAttr}>${escapeHtml(lead.note1)}</textarea>
                   </div>
                   <div class="mobile-field">
                     <span class="mobile-field-label">Notes 2</span>
-                    <textarea rows="1" class="cell-input cell-note" data-id="${escapeHtml(lead.id)}" data-field="note2" placeholder="Notes 2..." ${roAttr}>${escapeHtml(lead.note2)}</textarea>
+                    <textarea rows="1" class="cell-input cell-note" data-id="${escapeHtml(lead.id)}" data-field="note2" placeholder="Notes 2..." autocomplete="off" ${roAttr}>${escapeHtml(lead.note2)}</textarea>
                   </div>
                   <div class="mobile-field">
                     <span class="mobile-field-label">Notes 3</span>
-                    <textarea rows="1" class="cell-input cell-note" data-id="${escapeHtml(lead.id)}" data-field="note3" placeholder="Notes 3..." ${roAttr}>${escapeHtml(lead.note3)}</textarea>
+                    <textarea rows="1" class="cell-input cell-note" data-id="${escapeHtml(lead.id)}" data-field="note3" placeholder="Notes 3..." autocomplete="off" ${roAttr}>${escapeHtml(lead.note3)}</textarea>
                   </div>
                 </div>
                 <div class="mobile-card-actions">
