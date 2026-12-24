@@ -1,0 +1,645 @@
+#!/usr/bin/env python3
+"""
+Local CRM Server & Launcher for Outreach Lead Tracker.
+Zero external dependencies — uses Python standard library only.
+Binds strictly to 127.0.0.1 and persists all CRM data to data/crm_data.json.
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime
+import errno
+import hmac
+import json
+import mimetypes
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Optional
+
+BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_DATA_DIR = BASE_DIR / "data"
+SEED_DATA_FILE = DEFAULT_DATA_DIR / "crm_data.json"
+DATA_DIR = Path(os.environ["CRM_DATA_DIR"]).resolve() if os.environ.get("CRM_DATA_DIR") else DEFAULT_DATA_DIR
+BACKUP_DIR = DATA_DIR / "backups"
+DATA_FILE = DATA_DIR / "crm_data.json"
+LOCK_FILE = DATA_DIR / ".crm_server.lock"
+HTML_FILE = BASE_DIR / "outreach_lead_tracker.html"
+VENDOR_DIR = BASE_DIR / "vendor"
+
+CLOUD_MODE = bool(os.environ.get("PORT")) or os.environ.get("CRM_CLOUD_MODE", "").strip().lower() in ("1", "true", "yes")
+AUTH_USERNAME = os.environ.get("CRM_USERNAME", "admin")
+AUTH_PASSWORD = os.environ.get("CRM_PASSWORD", "")
+
+PREFERRED_PORTS = list(range(8765, 8776))
+MAX_DAILY_BACKUPS = 30
+HEARTBEAT_TIMEOUT_SEC = 120.0
+WINDOW_CLOSE_GRACE_SEC = 6.0
+NO_CLIENT_STARTUP_TIMEOUT_SEC = 45.0
+
+DATA_LOCK = threading.Lock()
+STATE_LOCK = threading.Lock()
+
+SERVER_INSTANCE: Optional[ThreadingHTTPServer] = None
+SERVER_PORT: int = 0
+SHUTDOWN_EVENT = threading.Event()
+
+CLIENT_STATE = {
+    "has_seen_client": False,
+    "last_heartbeat": time.monotonic(),
+    "last_window_close": 0.0,
+    "explicit_logoff": False,
+}
+
+
+def ensure_directories() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    # When using an external persistent volume (e.g., Railway /data), seed it once from the repo snapshot.
+    if DATA_DIR != DEFAULT_DATA_DIR.resolve() and not DATA_FILE.exists() and SEED_DATA_FILE.is_file():
+        with DATA_LOCK:
+            if not DATA_FILE.exists():
+                shutil.copy2(SEED_DATA_FILE, DATA_FILE)
+
+
+def utc_now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def local_today_str() -> str:
+    return datetime.datetime.now().strftime("%Y-%m-%d")
+
+
+def atomic_write_json(target: Path, payload: Any) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp_path = target.parent / tmp_name
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False)
+    try:
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(serialized)
+            fh.flush()
+            os.fsync(fh.fileno())
+        for attempt in range(8):
+            try:
+                os.replace(tmp_path, target)
+                return
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.03 * (attempt + 1))
+            except OSError as exc:
+                if getattr(exc, "winerror", None) in (5, 32) and attempt < 7:
+                    time.sleep(0.03 * (attempt + 1))
+                    continue
+                raise
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def read_data_file() -> Optional[dict[str, Any]]:
+    with DATA_LOCK:
+        if not DATA_FILE.exists():
+            return None
+        with open(DATA_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return None
+        return data
+
+
+class StaleRevisionError(ValueError):
+    def __init__(self, current_rev: int, incoming_rev: int) -> None:
+        super().__init__(f"Stale revision {incoming_rev} < current revision {current_rev}")
+        self.current_rev = current_rev
+        self.incoming_rev = incoming_rev
+
+
+def save_data_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ValueError("Payload must be a JSON object")
+    leads = payload.get("leads")
+    if not isinstance(leads, list):
+        raise ValueError("Payload 'leads' must be a list")
+
+    normalized = {
+        "version": int(payload.get("version") or 2),
+        "savedAt": utc_now_iso(),
+        "leads": leads,
+        "templates": payload.get("templates") if isinstance(payload.get("templates"), list) else [],
+        "trash": payload.get("trash") if isinstance(payload.get("trash"), list) else [],
+        "snapshots": payload.get("snapshots") if isinstance(payload.get("snapshots"), list) else [],
+        "meta": payload.get("meta") if isinstance(payload.get("meta"), dict) else {},
+        "theme": payload.get("theme") if payload.get("theme") in ("light", "dark") else "light",
+    }
+
+    with DATA_LOCK:
+        if DATA_FILE.exists():
+            try:
+                existing = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+                cur_rev = int((existing.get("meta") or {}).get("revision") or 0)
+                inc_rev = int((normalized.get("meta") or {}).get("revision") or 0)
+                if cur_rev > 0 and inc_rev > 0 and inc_rev < cur_rev:
+                    raise StaleRevisionError(cur_rev, inc_rev)
+            except StaleRevisionError:
+                raise
+            except Exception:
+                pass
+        atomic_write_json(DATA_FILE, normalized)
+
+    return normalized
+
+
+def write_daily_backup(force: bool = False) -> Optional[Path]:
+    ensure_directories()
+    backup_path = BACKUP_DIR / f"crm_data_{local_today_str()}.json"
+    with DATA_LOCK:
+        if not DATA_FILE.exists():
+            return None
+        if backup_path.exists() and not force:
+            return backup_path
+        with open(DATA_FILE, "r", encoding="utf-8") as fh:
+            current = json.load(fh)
+        atomic_write_json(backup_path, current)
+
+        # Prune older daily backups beyond MAX_DAILY_BACKUPS
+        daily_files = sorted(BACKUP_DIR.glob("crm_data_*.json"))
+        if len(daily_files) > MAX_DAILY_BACKUPS:
+            for old_file in daily_files[: len(daily_files) - MAX_DAILY_BACKUPS]:
+                try:
+                    old_file.unlink()
+                except OSError:
+                    pass
+    return backup_path
+
+
+def count_backups() -> int:
+    if not BACKUP_DIR.exists():
+        return 0
+    return len(list(BACKUP_DIR.glob("crm_data_*.json")))
+
+
+def check_existing_server() -> Optional[str]:
+    if not LOCK_FILE.exists():
+        return None
+    try:
+        info = json.loads(LOCK_FILE.read_text(encoding="utf-8"))
+        url = info.get("url")
+        if not url:
+            return None
+        req = urllib.request.Request(f"{url}/api/health", method="GET")
+        with urllib.request.urlopen(req, timeout=1.2) as resp:
+            if resp.status == 200:
+                body = json.loads(resp.read().decode("utf-8"))
+                if body.get("ok") and body.get("baseDir") == str(BASE_DIR):
+                    return url
+    except Exception:
+        pass
+    try:
+        LOCK_FILE.unlink()
+    except OSError:
+        pass
+    return None
+
+
+def write_lock_file(port: int) -> None:
+    ensure_directories()
+    atomic_write_json(
+        LOCK_FILE,
+        {
+            "pid": os.getpid(),
+            "port": port,
+            "url": f"http://127.0.0.1:{port}",
+            "baseDir": str(BASE_DIR),
+            "startedAt": utc_now_iso(),
+        },
+    )
+
+
+def remove_lock_file() -> None:
+    try:
+        if LOCK_FILE.exists():
+            info = json.loads(LOCK_FILE.read_text(encoding="utf-8"))
+            if info.get("pid") == os.getpid():
+                LOCK_FILE.unlink()
+    except Exception:
+        pass
+
+
+def trigger_shutdown(delay_sec: float = 0.2) -> None:
+    if SHUTDOWN_EVENT.is_set():
+        return
+    SHUTDOWN_EVENT.set()
+
+    def _stop() -> None:
+        time.sleep(delay_sec)
+        try:
+            write_daily_backup(force=True)
+        except Exception:
+            pass
+        remove_lock_file()
+        if SERVER_INSTANCE is not None:
+            try:
+                SERVER_INSTANCE.shutdown()
+            except Exception:
+                pass
+
+    threading.Thread(target=_stop, daemon=True).start()
+
+
+def find_app_browser() -> Optional[str]:
+    candidates = [
+        os.path.join(os.environ.get("ProgramFiles(x86)", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
+        os.path.join(os.environ.get("ProgramFiles", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
+        os.path.join(os.environ.get("ProgramFiles", ""), "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(os.environ.get("LocalAppData", ""), "Google", "Chrome", "Application", "chrome.exe"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    for cmd in ("msedge", "chrome", "google-chrome"):
+        found = shutil.which(cmd)
+        if found:
+            return found
+    return None
+
+
+def open_crm_window(url: str) -> None:
+    browser_exe = find_app_browser()
+    if browser_exe:
+        try:
+            creationflags = 0
+            if os.name == "nt":
+                creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen(
+                [browser_exe, f"--app={url}", "--new-window"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+            )
+            return
+        except Exception:
+            pass
+    webbrowser.open(url, new=1)
+
+
+class CRMRequestHandler(BaseHTTPRequestHandler):
+    server_version = "OutreachCRM/1.0"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Suppress noisy stdout logging (especially under pythonw)
+        return
+
+    def _send_json(self, status: int, payload: Any) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def _send_file(self, file_path: Path, content_type: Optional[str] = None) -> None:
+        if not file_path.is_file():
+            self.send_error(HTTPStatus.NOT_FOUND, "File not found")
+            return
+        data = file_path.read_bytes()
+        ctype = content_type or mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def _read_json_body(self) -> Any:
+        length_raw = self.headers.get("Content-Length", "0")
+        try:
+            length = int(length_raw)
+        except ValueError:
+            raise ValueError("Invalid Content-Length")
+        if length <= 0:
+            return {}
+        if length > 64 * 1024 * 1024:
+            raise ValueError("Payload too large")
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def _is_authorized(self) -> bool:
+        if not AUTH_PASSWORD:
+            return True
+        auth_header = self.headers.get("Authorization", "")
+        if not auth_header.startswith("Basic "):
+            return False
+        try:
+            decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
+            username, _, password = decoded.partition(":")
+        except Exception:
+            return False
+        return hmac.compare_digest(username, AUTH_USERNAME) and hmac.compare_digest(password, AUTH_PASSWORD)
+
+    def _require_auth(self) -> bool:
+        if self._is_authorized():
+            return True
+        body = b"Authentication required"
+        self.send_response(HTTPStatus.UNAUTHORIZED)
+        self.send_header("WWW-Authenticate", 'Basic realm="Outreach CRM"')
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+        return False
+
+    def do_GET(self) -> None:
+        path = self.path.split("?", 1)[0]
+
+        if path == "/api/health":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "port": SERVER_PORT,
+                    "pid": os.getpid(),
+                    "cloudMode": CLOUD_MODE,
+                    "baseDir": str(BASE_DIR),
+                    "dataFile": str(DATA_FILE),
+                },
+            )
+            return
+
+        if not self._require_auth():
+            return
+
+        if path in ("/", "/index.html", "/outreach_lead_tracker.html"):
+            with STATE_LOCK:
+                CLIENT_STATE["has_seen_client"] = True
+                CLIENT_STATE["last_heartbeat"] = time.monotonic()
+            self._send_file(HTML_FILE, "text/html; charset=utf-8")
+            return
+
+        if path.startswith("/vendor/"):
+            rel = path[len("/vendor/") :]
+            safe_path = (VENDOR_DIR / rel).resolve()
+            if VENDOR_DIR.resolve() not in safe_path.parents:
+                self.send_error(HTTPStatus.FORBIDDEN, "Forbidden")
+                return
+            self._send_file(safe_path)
+            return
+
+        if path == "/api/data":
+            with STATE_LOCK:
+                CLIENT_STATE["has_seen_client"] = True
+                CLIENT_STATE["last_heartbeat"] = time.monotonic()
+            try:
+                data = read_data_file()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "exists": data is not None,
+                        "data": data,
+                        "dataPath": "data/crm_data.json",
+                        "backupCount": count_backups(),
+                    },
+                )
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+            return
+
+        self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+
+    def do_POST(self) -> None:
+        path = self.path.split("?", 1)[0]
+
+        if not self._require_auth():
+            return
+
+        if path == "/api/heartbeat":
+            with STATE_LOCK:
+                CLIENT_STATE["has_seen_client"] = True
+                CLIENT_STATE["last_heartbeat"] = time.monotonic()
+                CLIENT_STATE["last_window_close"] = 0.0
+            self._send_json(HTTPStatus.OK, {"ok": True})
+            return
+
+        if path == "/api/window-closed":
+            try:
+                body = self._read_json_body()
+                if isinstance(body, dict) and isinstance(body.get("leads"), list):
+                    save_data_payload(body)
+            except Exception:
+                pass
+            self._send_json(HTTPStatus.OK, {"ok": True})
+            return
+
+        if path == "/api/data":
+            with STATE_LOCK:
+                CLIENT_STATE["has_seen_client"] = True
+                CLIENT_STATE["last_heartbeat"] = time.monotonic()
+            try:
+                body = self._read_json_body()
+                saved = save_data_payload(body)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "savedAt": saved["savedAt"],
+                        "leadCount": len(saved["leads"]),
+                        "backupCount": count_backups(),
+                    },
+                )
+            except StaleRevisionError as exc:
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {
+                        "ok": False,
+                        "error": str(exc),
+                        "currentRevision": exc.current_rev,
+                        "incomingRevision": exc.incoming_rev,
+                    },
+                )
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+
+        if path == "/api/logoff":
+            try:
+                body = self._read_json_body()
+                if isinstance(body, dict) and isinstance(body.get("leads"), list):
+                    save_data_payload(body)
+                backup_path = write_daily_backup(force=True)
+                current = read_data_file()
+                lead_count = len(current.get("leads", [])) if current else 0
+                with STATE_LOCK:
+                    CLIENT_STATE["explicit_logoff"] = True
+                backup_rel = ""
+                if backup_path:
+                    try:
+                        backup_rel = str(backup_path.relative_to(BASE_DIR))
+                    except ValueError:
+                        backup_rel = str(backup_path)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "cloudMode": CLOUD_MODE,
+                        "leadCount": lead_count,
+                        "backupFile": backup_rel,
+                        "backupCount": count_backups(),
+                    },
+                )
+                if not CLOUD_MODE:
+                    trigger_shutdown(0.25)
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+            return
+
+        self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+
+
+def bind_server() -> ThreadingHTTPServer:
+    if CLOUD_MODE:
+        host = os.environ.get("CRM_HOST", "0.0.0.0")
+        port = int(os.environ.get("PORT", "8765"))
+        return ThreadingHTTPServer((host, port), CRMRequestHandler)
+    for port in PREFERRED_PORTS:
+        try:
+            return ThreadingHTTPServer(("127.0.0.1", port), CRMRequestHandler)
+        except OSError as exc:
+            if exc.errno in (errno.EADDRINUSE, 10048, 10013):
+                continue
+            raise
+    return ThreadingHTTPServer(("127.0.0.1", 0), CRMRequestHandler)
+
+
+def idle_monitor_loop(auto_exit: bool) -> None:
+    started_at = time.monotonic()
+    while not SHUTDOWN_EVENT.is_set():
+        time.sleep(1.5)
+        if not auto_exit:
+            continue
+        now = time.monotonic()
+        with STATE_LOCK:
+            seen = CLIENT_STATE["has_seen_client"]
+            hb_age = now - CLIENT_STATE["last_heartbeat"]
+            closed_at = CLIENT_STATE["last_window_close"]
+            close_age = (now - closed_at) if closed_at > 0 else 0.0
+
+        if not seen and (now - started_at) > NO_CLIENT_STARTUP_TIMEOUT_SEC:
+            trigger_shutdown(0.1)
+            return
+
+        if seen:
+            if closed_at > 0 and close_age > WINDOW_CLOSE_GRACE_SEC and hb_age > WINDOW_CLOSE_GRACE_SEC:
+                trigger_shutdown(0.1)
+                return
+            if hb_age > HEARTBEAT_TIMEOUT_SEC:
+                trigger_shutdown(0.1)
+                return
+
+
+def main() -> int:
+    global SERVER_INSTANCE, SERVER_PORT
+
+    args = sys.argv[1:]
+    launch_browser = ("--launch" in args) and not CLOUD_MODE
+    auto_exit = ("--auto-exit" in args) and not CLOUD_MODE
+
+    ensure_directories()
+
+    if not CLOUD_MODE:
+        existing_url = check_existing_server()
+        if existing_url:
+            if launch_browser:
+                open_crm_window(existing_url)
+            else:
+                print(f"Outreach CRM is already running at: {existing_url}")
+                print("Open that URL in any browser.")
+            return 2 if not launch_browser else 0
+
+    # Ensure today's daily backup exists on first launch if data already exists
+    try:
+        write_daily_backup(force=False)
+    except Exception:
+        pass
+
+    SERVER_INSTANCE = bind_server()
+    SERVER_PORT = int(SERVER_INSTANCE.server_address[1])
+    display_host = os.environ.get("CRM_HOST", "0.0.0.0") if CLOUD_MODE else "127.0.0.1"
+    url = f"http://{display_host}:{SERVER_PORT}"
+    if not CLOUD_MODE:
+        write_lock_file(SERVER_PORT)
+
+    def _handle_signal(_sig: int, _frame: Any) -> None:
+        trigger_shutdown(0.05)
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _handle_signal)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, _handle_signal)
+
+    if auto_exit:
+        threading.Thread(target=idle_monitor_loop, args=(True,), daemon=True).start()
+
+    if launch_browser:
+        threading.Timer(0.25, open_crm_window, args=(url,)).start()
+    elif CLOUD_MODE:
+        print("==========================================")
+        print("  Outreach CRM Cloud Server Running")
+        print("==========================================")
+        print(f"  Bind: {url}")
+        print(f"  Data: {DATA_FILE}")
+        print(f"  Auth: {'enabled' if AUTH_PASSWORD else 'disabled'}")
+        print("", flush=True)
+    else:
+        print("==========================================")
+        print("  Outreach CRM Localhost Server Running")
+        print("==========================================")
+        print(f"  URL:  {url}")
+        print(f"  Data: {DATA_FILE}")
+        print("")
+        print("  Open the URL above in any browser.")
+        print('  Click "Log Off" in the CRM (or press Ctrl+C) to save backup & stop.')
+        print("", flush=True)
+
+    try:
+        SERVER_INSTANCE.serve_forever()
+    finally:
+        try:
+            write_daily_backup(force=True)
+        except Exception:
+            pass
+        if not CLOUD_MODE:
+            remove_lock_file()
+        try:
+            SERVER_INSTANCE.server_close()
+        except Exception:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

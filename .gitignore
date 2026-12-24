@@ -1,0 +1,17 @@
+# Local backups & runtime lock/temp files
+data/backups/
+data/.crm_server.lock
+data/*.tmp
+data/.*.tmp
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Secrets & OS files
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
