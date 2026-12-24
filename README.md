@@ -20,6 +20,16 @@ When deployed on Railway, `crm_server.py` automatically runs in cloud mode when 
 - **Password protection**: Set `CRM_USERNAME` (default `admin`) and `CRM_PASSWORD` in Railway environment variables to enable HTTP Basic Auth. `/api/health` stays unauthenticated for Railway healthchecks.
 - **Auto-deploy**: Any code changes pushed to GitHub automatically trigger a Railway redeploy. Live lead edits are saved directly to the Railway Volume (not committed back to GitHub).
 
+## Syncing Local & Railway Directly
+
+1. **Live CRM data (`Launch CRM.bat` → Railway)**:
+   - Copy `.env.example` to `.env.local` (gitignored) and set your Railway `CRM_PASSWORD`.
+   - Whenever you run `Launch CRM.bat`, all loads and saves go directly to `https://outreach-crm-production-bc5f0747.up.railway.app/api/data`.
+   - `data/crm_data.json` is automatically updated as a local backup snapshot on every successful load/save.
+2. **Code / HTML updates (`Deploy to Railway.bat` → GitHub → Railway)**:
+   - Double-click **`Deploy to Railway.bat`** after editing `crm_server.py`, `outreach_lead_tracker.html`, or other code/config files.
+   - It stages only code/HTML changes (excluding `data/crm_data.json` and `.env*`), commits, and pushes to `origin/main`, triggering Railway's automatic deploy.
+
 ## Moving to a New Laptop
 
 ```bash

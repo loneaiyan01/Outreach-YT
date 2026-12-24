@@ -41,9 +41,42 @@ LOCK_FILE = DATA_DIR / ".crm_server.lock"
 HTML_FILE = BASE_DIR / "outreach_lead_tracker.html"
 VENDOR_DIR = BASE_DIR / "vendor"
 
+
+def load_local_env_file() -> None:
+    """Load key=value pairs from .env.local (or .env) without overriding real env vars."""
+    for name in (".env.local", ".env"):
+        env_path = BASE_DIR / name
+        if not env_path.is_file():
+            continue
+        try:
+            for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                key = key.strip()
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                    value = value[1:-1]
+                if key and key not in os.environ:
+                    os.environ[key] = value
+        except OSError:
+            pass
+
+
+load_local_env_file()
+
 CLOUD_MODE = bool(os.environ.get("PORT")) or os.environ.get("CRM_CLOUD_MODE", "").strip().lower() in ("1", "true", "yes")
 AUTH_USERNAME = os.environ.get("CRM_USERNAME", "admin")
 AUTH_PASSWORD = os.environ.get("CRM_PASSWORD", "")
+REMOTE_URL = os.environ.get("CRM_REMOTE_URL", "").strip().rstrip("/")
+REMOTE_MODE = bool(REMOTE_URL) and not CLOUD_MODE
+REMOTE_USERNAME = os.environ.get("CRM_REMOTE_USERNAME", AUTH_USERNAME)
+REMOTE_PASSWORD = os.environ.get("CRM_REMOTE_PASSWORD", AUTH_PASSWORD)
+REMOTE_TIMEOUT_SEC = float(os.environ.get("CRM_REMOTE_TIMEOUT_SEC", "20"))
+LOCAL_AUTH_ENABLED = bool(AUTH_PASSWORD) and (
+    CLOUD_MODE or os.environ.get("CRM_REQUIRE_LOCAL_AUTH", "").strip().lower() in ("1", "true", "yes")
+)
 SESSION_COOKIE_NAME = "crm_session"
 SESSION_TTL_SEC = 30 * 24 * 60 * 60  # 30 days
 SESSION_SECRET = os.environ.get("CRM_SESSION_SECRET") or hashlib.sha256(
@@ -288,6 +321,59 @@ def atomic_write_json(target: Path, payload: Any) -> None:
                 tmp_path.unlink()
             except OSError:
                 pass
+
+
+def save_local_snapshot(payload: dict[str, Any]) -> None:
+    """Persist a local backup copy of remote Railway data without revision rejection."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("leads"), list):
+        return
+    normalized = {
+        "version": int(payload.get("version") or 2),
+        "savedAt": payload.get("savedAt") or utc_now_iso(),
+        "leads": payload["leads"],
+        "templates": payload.get("templates") if isinstance(payload.get("templates"), list) else [],
+        "trash": payload.get("trash") if isinstance(payload.get("trash"), list) else [],
+        "snapshots": payload.get("snapshots") if isinstance(payload.get("snapshots"), list) else [],
+        "meta": payload.get("meta") if isinstance(payload.get("meta"), dict) else {},
+        "theme": payload.get("theme") if payload.get("theme") in ("light", "dark") else "light",
+    }
+    with DATA_LOCK:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(DATA_FILE, normalized)
+
+
+def _remote_auth_headers() -> dict[str, str]:
+    headers = {"Accept": "application/json"}
+    if REMOTE_PASSWORD:
+        token = base64.b64encode(f"{REMOTE_USERNAME}:{REMOTE_PASSWORD}".encode("utf-8")).decode("ascii")
+        headers["Authorization"] = f"Basic {token}"
+    return headers
+
+
+def remote_request_json(method: str, path: str, payload: Optional[dict[str, Any]] = None) -> tuple[int, dict[str, Any]]:
+    url = f"{REMOTE_URL}{path}"
+    headers = _remote_auth_headers()
+    body_bytes: Optional[bytes] = None
+    if payload is not None:
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=REMOTE_TIMEOUT_SEC) as resp:
+            raw = resp.read().decode("utf-8")
+            parsed = json.loads(raw) if raw else {}
+            return int(resp.status), parsed if isinstance(parsed, dict) else {"ok": False, "error": "Invalid remote JSON"}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except Exception:
+            parsed = {"ok": False, "error": raw or f"HTTP {exc.code}"}
+        if not isinstance(parsed, dict):
+            parsed = {"ok": False, "error": f"HTTP {exc.code}"}
+        return int(exc.code), parsed
+    except Exception as exc:
+        return HTTPStatus.BAD_GATEWAY, {"ok": False, "error": f"Could not reach Railway ({REMOTE_URL}): {exc}"}
 
 
 def read_data_file() -> Optional[dict[str, Any]]:
@@ -553,7 +639,7 @@ class CRMRequestHandler(BaseHTTPRequestHandler):
         return hmac.compare_digest(sig, expected)
 
     def _is_authorized(self) -> bool:
-        if not AUTH_PASSWORD:
+        if not LOCAL_AUTH_ENABLED:
             return True
         if self._verify_session_cookie():
             return True
@@ -612,6 +698,8 @@ class CRMRequestHandler(BaseHTTPRequestHandler):
                     "port": SERVER_PORT,
                     "pid": os.getpid(),
                     "cloudMode": CLOUD_MODE,
+                    "remoteMode": REMOTE_MODE,
+                    "remoteUrl": REMOTE_URL if REMOTE_MODE else "",
                     "baseDir": str(BASE_DIR),
                     "dataFile": str(DATA_FILE),
                 },
@@ -656,6 +744,19 @@ class CRMRequestHandler(BaseHTTPRequestHandler):
             with STATE_LOCK:
                 CLIENT_STATE["has_seen_client"] = True
                 CLIENT_STATE["last_heartbeat"] = time.monotonic()
+            if REMOTE_MODE:
+                status, remote_body = remote_request_json("GET", "/api/data")
+                if status == HTTPStatus.OK and remote_body.get("ok") and isinstance(remote_body.get("data"), dict):
+                    try:
+                        save_local_snapshot(remote_body["data"])
+                    except Exception:
+                        pass
+                if isinstance(remote_body, dict):
+                    remote_body["remoteMode"] = True
+                    remote_body["remoteUrl"] = REMOTE_URL
+                    remote_body["backupCount"] = count_backups()
+                self._send_json(status, remote_body)
+                return
             try:
                 data = read_data_file()
                 self._send_json(
@@ -714,7 +815,12 @@ class CRMRequestHandler(BaseHTTPRequestHandler):
             try:
                 body = self._read_json_body()
                 if isinstance(body, dict) and isinstance(body.get("leads"), list):
-                    save_data_payload(body)
+                    if REMOTE_MODE:
+                        status, _ = remote_request_json("POST", "/api/data", body)
+                        if status == HTTPStatus.OK:
+                            save_local_snapshot(body)
+                    else:
+                        save_data_payload(body)
             except Exception:
                 pass
             self._send_json(HTTPStatus.OK, {"ok": True})
@@ -724,6 +830,27 @@ class CRMRequestHandler(BaseHTTPRequestHandler):
             with STATE_LOCK:
                 CLIENT_STATE["has_seen_client"] = True
                 CLIENT_STATE["last_heartbeat"] = time.monotonic()
+            if REMOTE_MODE:
+                try:
+                    body = self._read_json_body()
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                status, remote_body = remote_request_json("POST", "/api/data", body)
+                if status == HTTPStatus.OK and remote_body.get("ok"):
+                    try:
+                        if isinstance(body, dict) and isinstance(body.get("leads"), list):
+                            snapshot = dict(body)
+                            if remote_body.get("savedAt"):
+                                snapshot["savedAt"] = remote_body["savedAt"]
+                            save_local_snapshot(snapshot)
+                    except Exception:
+                        pass
+                if isinstance(remote_body, dict):
+                    remote_body["remoteMode"] = True
+                    remote_body["backupCount"] = count_backups()
+                self._send_json(status, remote_body)
+                return
             try:
                 body = self._read_json_body()
                 saved = save_data_payload(body)
@@ -754,7 +881,18 @@ class CRMRequestHandler(BaseHTTPRequestHandler):
             try:
                 body = self._read_json_body()
                 if isinstance(body, dict) and isinstance(body.get("leads"), list):
-                    save_data_payload(body)
+                    if REMOTE_MODE:
+                        status, remote_body = remote_request_json("POST", "/api/data", body)
+                        if status == HTTPStatus.OK and remote_body.get("ok"):
+                            snapshot = dict(body)
+                            if remote_body.get("savedAt"):
+                                snapshot["savedAt"] = remote_body["savedAt"]
+                            save_local_snapshot(snapshot)
+                        elif status != HTTPStatus.OK:
+                            self._send_json(status, remote_body)
+                            return
+                    else:
+                        save_data_payload(body)
                 backup_path = write_daily_backup(force=True)
                 current = read_data_file()
                 lead_count = len(current.get("leads", [])) if current else 0
@@ -771,6 +909,7 @@ class CRMRequestHandler(BaseHTTPRequestHandler):
                     {
                         "ok": True,
                         "cloudMode": CLOUD_MODE,
+                        "remoteMode": REMOTE_MODE,
                         "leadCount": lead_count,
                         "backupFile": backup_rel,
                         "backupCount": count_backups(),
@@ -845,11 +984,12 @@ def main() -> int:
                 print("Open that URL in any browser.")
             return 2 if not launch_browser else 0
 
-    # One-time idempotent repair for shifted lead notes on existing volumes
-    try:
-        apply_one_time_note_repair()
-    except Exception as exc:
-        print(f"[note-repair] error: {exc}", flush=True)
+    # One-time idempotent repair for shifted lead notes on existing volumes (skipped in remote proxy mode)
+    if not REMOTE_MODE:
+        try:
+            apply_one_time_note_repair()
+        except Exception as exc:
+            print(f"[note-repair] error: {exc}", flush=True)
 
     # Ensure today's daily backup exists on first launch if data already exists
     try:
@@ -885,6 +1025,19 @@ def main() -> int:
         print(f"  Bind: {url}")
         print(f"  Data: {DATA_FILE}")
         print(f"  Auth: {'enabled' if AUTH_PASSWORD else 'disabled'}")
+        print("", flush=True)
+    elif REMOTE_MODE:
+        print("==========================================")
+        print("  Outreach CRM Local -> Railway Sync Mode")
+        print("==========================================")
+        print(f"  Local URL:  {url}")
+        print(f"  Railway:    {REMOTE_URL}")
+        print(f"  Snapshot:   {DATA_FILE}")
+        print(f"  Auth:       {'configured' if REMOTE_PASSWORD else 'MISSING CRM_PASSWORD in .env.local'}")
+        print("")
+        print("  All loads and saves go directly to Railway.")
+        print("  Local data/crm_data.json is updated as a backup snapshot.")
+        print('  Click "Log Off" in the CRM (or press Ctrl+C) to save backup & stop.')
         print("", flush=True)
     else:
         print("==========================================")
